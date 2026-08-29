@@ -24,7 +24,7 @@ func TestEncodingTypes(t *testing.T) {
 		testSpan := createDummySpan()
 
 		cache := NewCacheStore(store, time.Duration(1*time.Hour))
-		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour))
+		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour), ProtoEncoding)
 		rw := NewTraceReader(store, cache, true)
 
 		sw.encodingType = jsonEncoding
@@ -41,7 +41,7 @@ func TestEncodingTypes(t *testing.T) {
 		testSpan := createDummySpan()
 
 		cache := NewCacheStore(store, time.Duration(1*time.Hour))
-		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour))
+		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour), ProtoEncoding)
 		// rw := NewTraceReader(store, cache)
 
 		sw.encodingType = 0x04
@@ -54,7 +54,7 @@ func TestEncodingTypes(t *testing.T) {
 		testSpan := createDummySpan()
 
 		cache := NewCacheStore(store, time.Duration(1*time.Hour))
-		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour))
+		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour), ProtoEncoding)
 		rw := NewTraceReader(store, cache, true)
 
 		err := sw.WriteSpan(context.Background(), &testSpan)
@@ -79,6 +79,18 @@ func TestEncodingTypes(t *testing.T) {
 	})
 }
 
+func TestNewSpanWriterEncoding(t *testing.T) {
+	runWithBadger(t, func(store *badger.DB, t *testing.T) {
+		cache := NewCacheStore(store, time.Duration(1*time.Hour))
+
+		assert.Equal(t, protoEncoding, NewSpanWriter(store, cache, time.Hour, ProtoEncoding).encodingType)
+		assert.Equal(t, jsonEncoding, NewSpanWriter(store, cache, time.Hour, JSONEncoding).encodingType)
+		// An unrecognized (including the zero-value) encoding falls back to the default.
+		assert.Equal(t, defaultEncoding, NewSpanWriter(store, cache, time.Hour, EncodingType(0x04)).encodingType)
+		assert.Equal(t, defaultEncoding, NewSpanWriter(store, cache, time.Hour, EncodingType(0)).encodingType)
+	})
+}
+
 func TestDecodeErrorReturns(t *testing.T) {
 	garbage := []byte{0x08}
 
@@ -93,7 +105,7 @@ func TestDuplicateTraceIDDetection(t *testing.T) {
 	runWithBadger(t, func(store *badger.DB, t *testing.T) {
 		testSpan := createDummySpan()
 		cache := NewCacheStore(store, time.Duration(1*time.Hour))
-		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour))
+		sw := NewSpanWriter(store, cache, time.Duration(1*time.Hour), ProtoEncoding)
 		rw := NewTraceReader(store, cache, true)
 		origStartTime := testSpan.StartTime
 

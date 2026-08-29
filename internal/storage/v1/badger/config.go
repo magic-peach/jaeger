@@ -4,11 +4,14 @@
 package badger
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/asaskevich/govalidator"
+
+	badgerstore "github.com/jaegertracing/jaeger/internal/storage/v1/badger/spanstore"
 )
 
 const (
@@ -16,6 +19,13 @@ const (
 	defaultMetricsUpdateInterval time.Duration = 10 * time.Second
 	defaultTTL                   time.Duration = time.Hour * 72
 	defaultDataDir               string        = string(os.PathSeparator) + "data"
+
+	// EncodingProto and EncodingJSON are the values accepted by Config.Encoding, selecting
+	// the on-disk encoding used for span values written to the store.
+	EncodingProto = "protobuf"
+	EncodingJSON  = "json"
+
+	defaultEncoding = EncodingProto
 )
 
 var (
@@ -45,6 +55,10 @@ type Config struct {
 	// ReadOnly opens the data store in read-only mode. Multiple instances can open the same
 	// store in read-only mode. Values still in the write-ahead-log must be replayed before opening.
 	ReadOnly bool `mapstructure:"read_only"`
+	// Encoding selects the on-disk encoding used for span values written to the store: either
+	// "protobuf" (the default) or "json". The encoding is recorded per span, so changing this
+	// setting is safe even on a store that already has data written with a different encoding.
+	Encoding string `mapstructure:"encoding"`
 }
 
 type TTL struct {
@@ -75,6 +89,7 @@ func DefaultConfig() *Config {
 		},
 		MaintenanceInterval:   defaultMaintenanceInterval,
 		MetricsUpdateInterval: defaultMetricsUpdateInterval,
+		Encoding:              defaultEncoding,
 	}
 }
 
@@ -85,6 +100,28 @@ func getCurrentExecutableDir() string {
 }
 
 func (c *Config) Validate() error {
+	if err := c.validateEncoding(); err != nil {
+		return err
+	}
 	_, err := govalidator.ValidateStruct(c)
 	return err
+}
+
+func (c *Config) validateEncoding() error {
+	switch c.Encoding {
+	case "", EncodingProto, EncodingJSON:
+		return nil
+	default:
+		return fmt.Errorf("unsupported badger encoding %q, expected %q or %q", c.Encoding, EncodingProto, EncodingJSON)
+	}
+}
+
+// encodingType maps the configured Encoding string to the badgerstore.EncodingType the span
+// writer expects, defaulting to protobuf for an empty or unrecognized value. Validate should
+// be called first to reject an unrecognized value; this is the last line of defense.
+func (c *Config) encodingType() badgerstore.EncodingType {
+	if c.Encoding == EncodingJSON {
+		return badgerstore.JSONEncoding
+	}
+	return badgerstore.ProtoEncoding
 }

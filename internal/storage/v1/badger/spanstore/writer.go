@@ -35,6 +35,20 @@ const (
 	defaultEncoding       byte = protoEncoding
 )
 
+// EncodingType selects how NewSpanWriter serializes span values before writing them to
+// Badger. The encoding is recorded per-entry in the entry's UserMeta byte, so the reader
+// always decodes a value using the encoding it was written with, regardless of what the
+// writer is currently configured to use — changing this is safe for a store that already
+// has data written with a different encoding.
+type EncodingType byte
+
+const (
+	// ProtoEncoding stores span values as marshaled protobuf. This is the default.
+	ProtoEncoding EncodingType = EncodingType(protoEncoding)
+	// JSONEncoding stores span values as marshaled JSON.
+	JSONEncoding EncodingType = EncodingType(jsonEncoding)
+)
+
 // SpanWriter for writing spans to badger
 type SpanWriter struct {
 	store        *badger.DB
@@ -43,13 +57,18 @@ type SpanWriter struct {
 	encodingType byte
 }
 
-// NewSpanWriter returns a SpawnWriter with cache
-func NewSpanWriter(db *badger.DB, c *CacheStore, ttl time.Duration) *SpanWriter {
+// NewSpanWriter returns a SpanWriter with cache. encoding selects the value encoding the
+// writer uses; an unrecognized value, including the zero value, falls back to ProtoEncoding.
+func NewSpanWriter(db *badger.DB, c *CacheStore, ttl time.Duration, encoding EncodingType) *SpanWriter {
+	encodingType := byte(encoding)
+	if encodingType != jsonEncoding && encodingType != protoEncoding {
+		encodingType = defaultEncoding
+	}
 	return &SpanWriter{
 		store:        db,
 		ttl:          ttl,
 		cache:        c,
-		encodingType: defaultEncoding, // TODO Make configurable
+		encodingType: encodingType,
 	}
 }
 

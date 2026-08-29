@@ -5,6 +5,7 @@ package badger
 
 import (
 	"flag"
+	"fmt"
 
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
@@ -20,6 +21,7 @@ const (
 	suffixMaintenanceInterval = ".maintenance-interval"
 	suffixMetricsInterval     = ".metrics-update-interval" // Intended only for testing purposes
 	suffixReadOnly            = ".read-only"
+	suffixEncoding            = ".encoding"
 )
 
 // AddFlags adds flags for Config.
@@ -64,6 +66,11 @@ func (c *Config) AddFlags(flagSet *flag.FlagSet) {
 		c.ReadOnly,
 		"Allows to open badger database in read only mode. Multiple instances can open same database in read-only mode. Values still in the write-ahead-log must be replayed before opening.",
 	)
+	flagSet.String(
+		prefix+suffixEncoding,
+		c.Encoding,
+		fmt.Sprintf("Encoding used to store span values, either %q or %q.", EncodingProto, EncodingJSON),
+	)
 }
 
 // InitFromViper initializes Config with properties from viper.
@@ -80,4 +87,5 @@ func initFromViper(config *Config, v *viper.Viper, _ *zap.Logger) {
 	config.MaintenanceInterval = v.GetDuration(prefix + suffixMaintenanceInterval)
 	config.MetricsUpdateInterval = v.GetDuration(prefix + suffixMetricsInterval)
 	config.ReadOnly = v.GetBool(prefix + suffixReadOnly)
+	config.Encoding = v.GetString(prefix + suffixEncoding)
 }
