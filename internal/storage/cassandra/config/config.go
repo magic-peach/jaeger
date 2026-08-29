@@ -72,6 +72,12 @@ type Schema struct {
 	// Ideally, operators should select a compaction window size that produces approximately less than 50 windows.
 	// For example, if writing with a 90 day TTL, a 3 day window would be a reasonable choice.
 	CompactionWindow time.Duration `mapstructure:"compaction_window" valid:"optional"`
+	// DependenciesTSBucket is the width of the time bucket the dependencies_v2 table partitions
+	// rows by (its ts_bucket column). Writes are grouped into the bucket their timestamp
+	// truncates to, and reads enumerate the buckets a query's time range spans. 0 (the zero
+	// value) defers to the storage's built-in default of 24 hours; if set, it must be at least
+	// 1 minute.
+	DependenciesTSBucket time.Duration `mapstructure:"dependencies_ts_bucket" valid:"optional"`
 }
 
 type Query struct {
@@ -100,13 +106,14 @@ type BasicAuthenticator struct {
 func DefaultConfiguration() Configuration {
 	return Configuration{
 		Schema: Schema{
-			CreateSchema:      false,
-			Keyspace:          "jaeger_dc1",
-			Datacenter:        "dc1",
-			TraceTTL:          2 * 24 * time.Hour,
-			DependenciesTTL:   2 * 24 * time.Hour,
-			ReplicationFactor: 1,
-			CompactionWindow:  2 * time.Hour,
+			CreateSchema:         false,
+			Keyspace:             "jaeger_dc1",
+			Datacenter:           "dc1",
+			TraceTTL:             2 * 24 * time.Hour,
+			DependenciesTTL:      2 * 24 * time.Hour,
+			ReplicationFactor:    1,
+			CompactionWindow:     2 * time.Hour,
+			DependenciesTSBucket: 24 * time.Hour,
 		},
 		Connection: Connection{
 			Servers:            []string{"127.0.0.1"},
@@ -192,6 +199,10 @@ func isValidTTL(duration time.Duration) bool {
 	return duration == 0 || duration >= time.Second
 }
 
+func isValidTSBucket(duration time.Duration) bool {
+	return duration == 0 || duration >= time.Minute
+}
+
 func (c *Configuration) Validate() error {
 	_, err := govalidator.ValidateStruct(c)
 	if err != nil {
@@ -208,6 +219,10 @@ func (c *Configuration) Validate() error {
 
 	if c.Schema.CompactionWindow < time.Minute {
 		return errors.New("compaction_window should at least be 1 minute")
+	}
+
+	if !isValidTSBucket(c.Schema.DependenciesTSBucket) {
+		return errors.New("dependencies_ts_bucket can either be 0 or greater than or equal to 1 minute")
 	}
 
 	return nil

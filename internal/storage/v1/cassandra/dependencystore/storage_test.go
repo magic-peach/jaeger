@@ -37,7 +37,7 @@ func withDepStore(version Version, fn func(s *depStorageTest)) {
 	logger, logBuffer := testutils.NewLogger()
 	metricsFactory := metricstest.NewFactory(time.Second)
 	defer metricsFactory.Stop()
-	store, _ := NewDependencyStore(session, metricsFactory, logger, version)
+	store, _ := NewDependencyStore(session, metricsFactory, logger, version, defaultTSBucket)
 	s := &depStorageTest{
 		session:   session,
 		logger:    logger,
@@ -59,7 +59,7 @@ func TestVersionIsValid(t *testing.T) {
 }
 
 func TestInvalidVersion(t *testing.T) {
-	_, err := NewDependencyStore(&mocks.Session{}, metrics.NullFactory, zap.NewNop(), versionEnumEnd)
+	_, err := NewDependencyStore(&mocks.Session{}, metrics.NullFactory, zap.NewNop(), versionEnumEnd, defaultTSBucket)
 	require.Error(t, err)
 }
 
@@ -253,7 +253,69 @@ func TestGetBuckets(t *testing.T) {
 			time.Date(2017, time.January, 26, 0, 0, 0, 0, time.UTC),
 		}
 	)
-	assert.Equal(t, expected, getBuckets(start, end))
+	assert.Equal(t, expected, getBuckets(start, end, defaultTSBucket))
+}
+
+func TestGetBuckets_CustomBucketWidth(t *testing.T) {
+	var (
+		start    = time.Date(2017, time.January, 24, 1, 0, 0, 0, time.UTC)
+		end      = time.Date(2017, time.January, 24, 4, 30, 0, 0, time.UTC)
+		expected = []time.Time{
+			time.Date(2017, time.January, 24, 0, 0, 0, 0, time.UTC),
+			time.Date(2017, time.January, 24, 2, 0, 0, 0, time.UTC),
+			time.Date(2017, time.January, 24, 4, 0, 0, 0, time.UTC),
+		}
+	)
+	assert.Equal(t, expected, getBuckets(start, end, 2*time.Hour))
+}
+
+func TestNewDependencyStore_TSBucket(t *testing.T) {
+	tests := []struct {
+		name     string
+		tsBucket time.Duration
+		expected time.Duration
+	}{
+		{name: "unset falls back to default", tsBucket: 0, expected: defaultTSBucket},
+		{name: "negative falls back to default", tsBucket: -time.Hour, expected: defaultTSBucket},
+		{name: "custom value is honored", tsBucket: 2 * time.Hour, expected: 2 * time.Hour},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := NewDependencyStore(&mocks.Session{}, metrics.NullFactory, zap.NewNop(), V2, test.tsBucket)
+			require.NoError(t, err)
+			assert.Equal(t, test.expected, store.tsBucket)
+		})
+	}
+}
+
+// TestDependencyStoreWrite_CustomTSBucket verifies WriteDependencies truncates the write
+// timestamp using the store's configured tsBucket rather than a hardcoded default.
+func TestDependencyStoreWrite_CustomTSBucket(t *testing.T) {
+	session := &mocks.Session{}
+	logger, _ := testutils.NewLogger()
+	metricsFactory := metricstest.NewFactory(time.Second)
+	defer metricsFactory.Stop()
+	store, err := NewDependencyStore(session, metricsFactory, logger, V2, 2*time.Hour)
+	require.NoError(t, err)
+
+	query := &mocks.Query{}
+	query.On("Exec").Return(nil)
+
+	var args []any
+	captureArgs := mock.MatchedBy(func(v []any) bool {
+		args = v
+		return true
+	})
+	session.On("Query", mock.AnythingOfType("string"), captureArgs).Return(query)
+
+	ts := time.Date(2017, time.January, 24, 11, 15, 17, 12345, time.UTC)
+	err = store.WriteDependencies(ts, []model.DependencyLink{{Parent: "a", Child: "b", CallCount: 1}})
+	require.NoError(t, err)
+
+	require.Len(t, args, 3)
+	bucket, ok := args[1].(time.Time)
+	require.True(t, ok, "expecting second arg as time.Time")
+	assert.Equal(t, time.Date(2017, time.January, 24, 10, 0, 0, 0, time.UTC), bucket)
 }
 
 func matchEverything() any {

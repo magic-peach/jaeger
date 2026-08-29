@@ -144,4 +144,28 @@ func TestConfigSchemaValidation(t *testing.T) {
 	cfg.Schema.DependenciesTTL = time.Second - 1
 	err = cfg.Validate()
 	require.Error(t, err)
+
+	cfg.Schema.DependenciesTTL = time.Second
+	cfg.Schema.DependenciesTSBucket = time.Minute - 1
+	err = cfg.Validate()
+	require.Error(t, err)
+}
+
+func TestConfigDependenciesTSBucketValidation(t *testing.T) {
+	base := DefaultConfiguration()
+
+	base.Schema.DependenciesTSBucket = 0
+	require.NoError(t, base.Validate(), "0 defers to the storage's built-in default")
+
+	base.Schema.DependenciesTSBucket = time.Minute
+	require.NoError(t, base.Validate())
+
+	base.Schema.DependenciesTSBucket = 24 * time.Hour
+	require.NoError(t, base.Validate())
+
+	base.Schema.DependenciesTSBucket = time.Second
+	require.Error(t, base.Validate())
+
+	base.Schema.DependenciesTSBucket = -time.Hour
+	require.Error(t, base.Validate())
 }

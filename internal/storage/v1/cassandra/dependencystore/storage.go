@@ -39,8 +39,9 @@ const (
 	depsSelectStmtV1 = "SELECT ts, dependencies FROM dependencies WHERE ts_index >= ? AND ts_index < ?"
 	depsSelectStmtV2 = "SELECT ts, dependencies FROM dependencies_v2 WHERE ts_bucket IN ? AND ts >= ? AND ts < ?"
 
-	// TODO: Make this customizable.
-	tsBucket = 24 * time.Hour
+	// defaultTSBucket is used when NewDependencyStore is given a non-positive bucket duration,
+	// e.g. when the caller leaves config.Configuration.Schema.DependenciesTSBucket unset.
+	defaultTSBucket = 24 * time.Hour
 )
 
 var errInvalidVersion = errors.New("invalid version")
@@ -51,23 +52,34 @@ type DependencyStore struct {
 	dependenciesTableMetrics *casmetrics.Table
 	logger                   *zap.Logger
 	version                  Version
+	// tsBucket is the width of the time bucket the V2 schema partitions dependencies_v2 rows
+	// by (the ts_bucket column). WriteDependencies truncates the write timestamp to it, and
+	// GetDependencies enumerates the buckets a [startTs, endTs) query range spans.
+	tsBucket time.Duration
 }
 
-// NewDependencyStore returns a DependencyStore
+// NewDependencyStore returns a DependencyStore. tsBucket selects the V2 schema's time bucket
+// width; a non-positive value (including the zero value, e.g. an unset config field) falls
+// back to defaultTSBucket. V1 ignores tsBucket entirely.
 func NewDependencyStore(
 	session cassandra.Session,
 	metricsFactory metrics.Factory,
 	logger *zap.Logger,
 	version Version,
+	tsBucket time.Duration,
 ) (*DependencyStore, error) {
 	if !version.IsValid() {
 		return nil, errInvalidVersion
+	}
+	if tsBucket <= 0 {
+		tsBucket = defaultTSBucket
 	}
 	return &DependencyStore{
 		session:                  session,
 		dependenciesTableMetrics: casmetrics.NewTable(metricsFactory, "dependencies"),
 		logger:                   logger,
 		version:                  version,
+		tsBucket:                 tsBucket,
 	}, nil
 }
 
@@ -89,7 +101,7 @@ func (s *DependencyStore) WriteDependencies(ts time.Time, dependencies []model.D
 	case V1:
 		query = s.session.Query(depsInsertStmtV1, ts, ts, deps)
 	case V2:
-		query = s.session.Query(depsInsertStmtV2, ts, ts.Truncate(tsBucket), deps)
+		query = s.session.Query(depsInsertStmtV2, ts, ts.Truncate(s.tsBucket), deps)
 	default:
 		return fmt.Errorf("unsupported schema version: %v", s.version)
 	}
@@ -104,7 +116,7 @@ func (s *DependencyStore) GetDependencies(_ context.Context, endTs time.Time, lo
 	case V1:
 		query = s.session.Query(depsSelectStmtV1, startTs, endTs)
 	case V2:
-		query = s.session.Query(depsSelectStmtV2, getBuckets(startTs, endTs), startTs, endTs)
+		query = s.session.Query(depsSelectStmtV2, getBuckets(startTs, endTs, s.tsBucket), startTs, endTs)
 	default:
 		return nil, fmt.Errorf("unsupported schema version: %v", s.version)
 	}
@@ -133,7 +145,7 @@ func (s *DependencyStore) GetDependencies(_ context.Context, endTs time.Time, lo
 	return mDependency, nil
 }
 
-func getBuckets(startTs time.Time, endTs time.Time) []time.Time {
+func getBuckets(startTs time.Time, endTs time.Time, tsBucket time.Duration) []time.Time {
 	// TODO: Preallocate the array using some maths and maybe use a pool? This endpoint probably isn't used enough to warrant this.
 	var tsBuckets []time.Time
 	for ts := startTs.Truncate(tsBucket); ts.Before(endTs); ts = ts.Add(tsBucket) {
