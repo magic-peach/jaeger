@@ -751,6 +751,50 @@ func TestBuildRotations(t *testing.T) {
 	}
 }
 
+// TestBuildSamplingAndDependencyRotationsWithRemoteClusters verifies that
+// buildSamplingRotation and buildDependencyRotation qualify read targets with
+// remote_read_clusters, matching the behavior buildRotations already has for
+// span and service indices.
+func TestBuildSamplingAndDependencyRotationsWithRemoteClusters(t *testing.T) {
+	date := time.Date(2019, 10, 10, 5, 0, 0, 0, time.UTC)
+	dateLayout := "2006-01-02"
+	dateLayoutFormat := date.UTC().Format(dateLayout)
+
+	cfg := escfg.Configuration{
+		RemoteReadClusters: []string{"cluster_one", "cluster_two"},
+	}
+	f := &FactoryBase{config: &cfg, logger: zap.NewNop()}
+
+	samplingRotation := f.buildSamplingRotation()
+	assert.Equal(t, []string{
+		"jaeger-sampling-" + dateLayoutFormat,
+		"cluster_one:jaeger-sampling-" + dateLayoutFormat,
+		"cluster_two:jaeger-sampling-" + dateLayoutFormat,
+	}, samplingRotation.ReadTargets(date, date))
+	assert.Equal(t, "jaeger-sampling-"+dateLayoutFormat, samplingRotation.WriteTarget(date))
+
+	dependencyRotation := f.buildDependencyRotation()
+	assert.Equal(t, []string{
+		"jaeger-dependencies-" + dateLayoutFormat,
+		"cluster_one:jaeger-dependencies-" + dateLayoutFormat,
+		"cluster_two:jaeger-dependencies-" + dateLayoutFormat,
+	}, dependencyRotation.ReadTargets(date, date))
+	assert.Equal(t, "jaeger-dependencies-"+dateLayoutFormat, dependencyRotation.WriteTarget(date))
+}
+
+// TestBuildSamplingRotationNoRemoteClusters verifies that when no remote
+// clusters are configured, sampling read targets are unqualified — guarding
+// against the fix regressing the default (no remote clusters) case.
+func TestBuildSamplingRotationNoRemoteClusters(t *testing.T) {
+	date := time.Date(2019, 10, 10, 5, 0, 0, 0, time.UTC)
+	dateLayout := "2006-01-02"
+	dateLayoutFormat := date.UTC().Format(dateLayout)
+
+	f := &FactoryBase{config: &escfg.Configuration{}, logger: zap.NewNop()}
+	samplingRotation := f.buildSamplingRotation()
+	assert.Equal(t, []string{"jaeger-sampling-" + dateLayoutFormat}, samplingRotation.ReadTargets(date, date))
+}
+
 // TestIndicesClientFromConfig verifies the factory derives the template-rendering
 // ILM inputs from the span rotation config: auto_rollover with a policy name
 // enables ILM, while periodic rotation (or an empty policy name) leaves it off.
