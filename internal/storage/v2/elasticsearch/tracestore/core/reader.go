@@ -234,7 +234,9 @@ func (s *SpanReader) GetServices(ctx context.Context) ([]string, error) {
 	return s.serviceOperationStorage.getServices(ctx, jaegerIndices, s.maxDocCount)
 }
 
-// GetOperations returns all operations for a specific service traced by Jaeger
+// GetOperations returns all operations for a specific service traced by Jaeger.
+// An empty query.SpanKind returns operations for every kind (see
+// dbmodel.OperationQueryParameters); otherwise results are filtered to that kind.
 func (s *SpanReader) GetOperations(
 	ctx context.Context,
 	query dbmodel.OperationQueryParameters,
@@ -243,20 +245,7 @@ func (s *SpanReader) GetOperations(
 	defer span.End()
 	currentTime := time.Now()
 	jaegerIndices := s.serviceRotation.ReadTargets(currentTime.Add(-s.servicesMaxLookback), currentTime)
-	operations, err := s.serviceOperationStorage.getOperations(ctx, jaegerIndices, query.ServiceName, s.maxDocCount)
-	if err != nil {
-		return nil, err
-	}
-
-	// TODO: https://github.com/jaegertracing/jaeger/issues/1923
-	// 	- return the operations with actual span kind that meet requirement
-	var result []dbmodel.Operation
-	for _, operation := range operations {
-		result = append(result, dbmodel.Operation{
-			Name: operation,
-		})
-	}
-	return result, err
+	return s.serviceOperationStorage.getOperations(ctx, jaegerIndices, query, s.maxDocCount)
 }
 
 // FindTraces retrieves traces that match the traceQuery

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,10 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/jaegertracing/jaeger-idl/model/v1"
 	"github.com/jaegertracing/jaeger/internal/metrics"
 	es "github.com/jaegertracing/jaeger/internal/storage/elasticsearch"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/config"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/esclient"
+	esquery "github.com/jaegertracing/jaeger/internal/storage/elasticsearch/query"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/snapshottest"
 	"github.com/jaegertracing/jaeger/internal/storage/v2/elasticsearch/tracestore/core/dbmodel"
 )
@@ -52,6 +55,77 @@ func TestToUpsertItem(t *testing.T) {
 	s.commitToCache(key)
 	_, _, ok = s.toUpsertItem(indexName, jsonSpan)
 	assert.False(t, ok, "must be cached after confirm")
+}
+
+func TestToUpsertItem_SpanKind(t *testing.T) {
+	jsonSpan := &dbmodel.Span{
+		OperationName: "operation",
+		Process:       dbmodel.Process{ServiceName: "service"},
+		Tags: []dbmodel.KeyValue{
+			{Key: model.SpanKindKey, Value: "server"},
+		},
+	}
+	s := NewServiceOperationStorage(nil, zap.NewNop(), time.Hour)
+
+	item, _, ok := s.toUpsertItem("jaeger-1995-04-21", jsonSpan)
+	require.True(t, ok)
+	service, isService := item.Body.(dbmodel.Service)
+	require.True(t, isService)
+	assert.Equal(t, "server", service.SpanKind)
+
+	// A different spanKind for the same service:operation pair must not collide
+	// with the first — otherwise the later write would silently overwrite the
+	// earlier kind's document.
+	clientSpan := &dbmodel.Span{
+		OperationName: "operation",
+		Process:       dbmodel.Process{ServiceName: "service"},
+		Tags: []dbmodel.KeyValue{
+			{Key: model.SpanKindKey, Value: "client"},
+		},
+	}
+	clientItem, _, ok := s.toUpsertItem("jaeger-1995-04-21", clientSpan)
+	require.True(t, ok)
+	assert.NotEqual(t, item.ID, clientItem.ID, "different span kinds must get different document IDs")
+}
+
+func TestSpanKindTag(t *testing.T) {
+	tests := []struct {
+		name     string
+		span     *dbmodel.Span
+		expected string
+	}{
+		{
+			name:     "no tags",
+			span:     &dbmodel.Span{},
+			expected: "",
+		},
+		{
+			name: "span.kind tag present",
+			span: &dbmodel.Span{
+				Tags: []dbmodel.KeyValue{{Key: model.SpanKindKey, Value: "producer"}},
+			},
+			expected: "producer",
+		},
+		{
+			name: "span.kind tag with non-string value is ignored",
+			span: &dbmodel.Span{
+				Tags: []dbmodel.KeyValue{{Key: model.SpanKindKey, Value: 42}},
+			},
+			expected: "",
+		},
+		{
+			name: "unrelated tags do not match",
+			span: &dbmodel.Span{
+				Tags: []dbmodel.KeyValue{{Key: "http.method", Value: "GET"}},
+			},
+			expected: "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, spanKindTag(tc.span))
+		})
+	}
 }
 
 func TestServiceOperationStorage_ClearCache(t *testing.T) {
@@ -191,6 +265,79 @@ func TestSpanReader_GetOperations(t *testing.T) {
 	}
 }
 
+// operationsWithKindsResponseJSON has two operation buckets: "op-multi-kind" was
+// observed under two span kinds (its spanKind sub-aggregation has two buckets),
+// and "op-legacy" has no spanKind sub-bucket at all, as if every document behind
+// it predates the spanKind field (see parseOperations).
+const operationsWithKindsResponseJSON = `{
+  "buckets": [
+    {
+      "key": "op-multi-kind",
+      "doc_count": 5,
+      "distinct_span_kinds": {"buckets": [
+        {"key": "server", "doc_count": 3},
+        {"key": "client", "doc_count": 2}
+      ]}
+    },
+    {
+      "key": "op-legacy",
+      "doc_count": 1
+    }
+  ]
+}`
+
+func operationsWithKindsResponse(t *testing.T) *esclient.SearchResponse {
+	raw := fmt.Sprintf(`{"aggregations":{%q:%s}}`, operationsAggregation, operationsWithKindsResponseJSON)
+	var resp esclient.SearchResponse
+	require.NoError(t, json.Unmarshal([]byte(raw), &resp))
+	return &resp
+}
+
+// TestSpanReader_GetOperations_SpanKind covers the two pieces #1923 adds beyond
+// TestSpanReader_GetOperations: an operation surfaced once per distinct spanKind
+// sub-bucket, a legacy operation with no spanKind sub-bucket surfacing once with
+// an empty SpanKind, and query.SpanKind narrowing the ES query to a bool filter
+// on both serviceName and spanKind.
+func TestSpanReader_GetOperations_SpanKind(t *testing.T) {
+	withSpanReader(t, func(r *spanReaderTest) {
+		r.searcher.On("Search", mock.Anything, mock.Anything, mock.MatchedBy(func(req esclient.SearchRequest) bool {
+			boolQuery, ok := req.Query.(*esquery.BoolQuery)
+			return ok && boolQuery != nil
+		})).Return(operationsWithKindsResponse(t), nil)
+
+		operations, err := r.reader.GetOperations(
+			context.Background(),
+			dbmodel.OperationQueryParameters{ServiceName: "someService", SpanKind: "server"},
+		)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []dbmodel.Operation{
+			{Name: "op-multi-kind", SpanKind: "server"},
+			{Name: "op-multi-kind", SpanKind: "client"},
+			{Name: "op-legacy"},
+		}, operations)
+	})
+}
+
+// TestSpanReader_GetOperations_NoSpanKindFilter asserts that an empty
+// query.SpanKind keeps the plain single-term query shape (no bool wrapper) that
+// predates the spanKind filter, so existing deployments see no query-shape change
+// when the filter is not used.
+func TestSpanReader_GetOperations_NoSpanKindFilter(t *testing.T) {
+	withSpanReader(t, func(r *spanReaderTest) {
+		r.searcher.On("Search", mock.Anything, mock.Anything, mock.MatchedBy(func(req esclient.SearchRequest) bool {
+			term, ok := req.Query.(*esquery.TermQuery)
+			return ok && term != nil
+		})).Return(oneBucketResponse(operationsAggregation), nil)
+
+		operations, err := r.reader.GetOperations(
+			context.Background(),
+			dbmodel.OperationQueryParameters{ServiceName: "someService"},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []dbmodel.Operation{{Name: "123"}}, operations)
+	})
+}
+
 // TestServiceOperationStorage_ReadWithoutSearcher verifies the read methods
 // fail clearly (not with a nil-pointer panic) when the storage was built for
 // write-only use, i.e. with a nil searcher.
@@ -200,7 +347,7 @@ func TestServiceOperationStorage_ReadWithoutSearcher(t *testing.T) {
 	_, err := s.getServices(context.Background(), []string{"idx"}, 10)
 	require.ErrorIs(t, err, errNoSearcher)
 
-	_, err = s.getOperations(context.Background(), []string{"idx"}, "svc", 10)
+	_, err = s.getOperations(context.Background(), []string{"idx"}, dbmodel.OperationQueryParameters{ServiceName: "svc"}, 10)
 	require.ErrorIs(t, err, errNoSearcher)
 }
 
@@ -286,7 +433,7 @@ func TestServiceOperationRequestSnapshots(t *testing.T) {
 		getServices[version] = rec.Marshal(t)
 
 		rec.Reset()
-		_, err = sos.getOperations(ctx, []string{readIndex}, "test-service", 10)
+		_, err = sos.getOperations(ctx, []string{readIndex}, dbmodel.OperationQueryParameters{ServiceName: "test-service"}, 10)
 		require.NoError(t, err)
 		getOperations[version] = rec.Marshal(t)
 

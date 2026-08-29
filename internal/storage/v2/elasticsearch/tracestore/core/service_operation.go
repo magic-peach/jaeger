@@ -14,6 +14,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/jaegertracing/jaeger-idl/model/v1"
 	"github.com/jaegertracing/jaeger/internal/cache"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/esclient"
 	"github.com/jaegertracing/jaeger/internal/storage/elasticsearch/query"
@@ -21,7 +22,8 @@ import (
 )
 
 const (
-	serviceName = "serviceName"
+	serviceName   = "serviceName"
+	spanKindField = "spanKind"
 
 	// serviceCacheTTLDefault is how long a written service:operation pair is
 	// remembered when the configuration does not say.
@@ -29,6 +31,13 @@ const (
 
 	operationsAggregation = "distinct_operations"
 	servicesAggregation   = "distinct_services"
+	spanKindsAggregation  = "distinct_span_kinds"
+
+	// maxSpanKindsPerOperation bounds the spanKind sub-aggregation. The domain has
+	// at most 6 values (the 5 OTEL span kinds plus "" for spans that predate this
+	// field or never carried a span.kind tag), so this is generous headroom rather
+	// than a real limit.
+	maxSpanKindsPerOperation = 10
 )
 
 // errNoSearcher is returned by the read methods (getServices/getOperations) when
@@ -79,6 +88,7 @@ func (s *ServiceOperationStorage) toUpsertItem(indexName string, jsonSpan *dbmod
 	service := dbmodel.Service{
 		ServiceName:   jsonSpan.Process.ServiceName,
 		OperationName: jsonSpan.OperationName,
+		SpanKind:      spanKindTag(jsonSpan),
 	}
 	cacheKey := hashCode(service)
 	if s.serviceCache.Get(cacheKey) != nil {
@@ -156,21 +166,81 @@ func (s *ServiceOperationStorage) getServices(ctx context.Context, indices []str
 	return aggregationKeys(resp, servicesAggregation)
 }
 
-func (s *ServiceOperationStorage) getOperations(ctx context.Context, indices []string, service string, maxDocCount int) ([]string, error) {
+func (s *ServiceOperationStorage) getOperations(ctx context.Context, indices []string, queryParams dbmodel.OperationQueryParameters, maxDocCount int) ([]dbmodel.Operation, error) {
 	if s.searcher == nil {
 		return nil, errNoSearcher
 	}
+	// Empty SpanKind means "all kinds" (see OperationQueryParameters), so only add
+	// the filter when one was requested — matching the plain single-term query
+	// shape used before spanKind existed.
+	var esQuery query.Query = query.NewTermQuery(serviceName, queryParams.ServiceName)
+	if queryParams.SpanKind != "" {
+		esQuery = query.NewBoolQuery().Must(
+			query.NewTermQuery(serviceName, queryParams.ServiceName),
+			query.NewTermQuery(spanKindField, queryParams.SpanKind),
+		)
+	}
 	resp, err := s.searcher.Search(ctx, indices, esclient.SearchRequest{
 		Size:  0,
-		Query: query.NewTermQuery(serviceName, service),
+		Query: esQuery,
 		Aggregations: map[string]query.Aggregation{
-			operationsAggregation: query.NewTermsAggregation(operationNameField).Size(maxDocCount),
+			operationsAggregation: query.NewTermsAggregation(operationNameField).
+				Size(maxDocCount).
+				SubAggregation(spanKindsAggregation, query.NewTermsAggregation(spanKindField).Size(maxSpanKindsPerOperation)),
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search operations failed: %w", err)
 	}
-	return aggregationKeys(resp, operationsAggregation)
+	return parseOperations(resp)
+}
+
+// parseOperations extracts (operationName, spanKind) pairs from the operations
+// aggregation. A document written before the spanKind field existed (or for a
+// span without a span.kind tag) carries no value for it, so its operation bucket
+// has no spanKind sub-bucket at all; such an operation is surfaced once with an
+// empty SpanKind rather than dropped.
+func parseOperations(resp *esclient.SearchResponse) ([]dbmodel.Operation, error) {
+	if resp == nil {
+		return nil, errors.New("nil search response")
+	}
+	if resp.Aggregations == nil {
+		return []dbmodel.Operation{}, nil
+	}
+	agg, ok := resp.Aggregations.Terms(operationsAggregation)
+	if !ok {
+		return nil, errors.New("could not find aggregation of " + operationsAggregation)
+	}
+	var operations []dbmodel.Operation
+	for _, bucket := range agg.Buckets {
+		kinds, ok := bucket.Terms(spanKindsAggregation)
+		if !ok || len(kinds.Buckets) == 0 {
+			operations = append(operations, dbmodel.Operation{Name: bucket.Key})
+			continue
+		}
+		for _, kindBucket := range kinds.Buckets {
+			operations = append(operations, dbmodel.Operation{
+				Name:     bucket.Key,
+				SpanKind: kindBucket.Key,
+			})
+		}
+	}
+	return operations, nil
+}
+
+// spanKindTag returns the span's span.kind tag value, or "" when the tag is
+// absent. The writer omits the tag entirely for SPAN_KIND_UNSPECIFIED (see
+// getTagFromSpanKind in to_dbmodel.go), mirroring the Cassandra storage's
+// GetSpanKind.
+func spanKindTag(span *dbmodel.Span) string {
+	for _, tag := range span.Tags {
+		if tag.Key == model.SpanKindKey {
+			if v, ok := tag.Value.(string); ok {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // aggregationKeys extracts the bucket keys of a named terms aggregation. A
@@ -198,5 +268,9 @@ func hashCode(s dbmodel.Service) string {
 	h := fnv.New64a()
 	h.Write([]byte(s.ServiceName))
 	h.Write([]byte(s.OperationName))
+	// SpanKind is part of the key so an operation observed under two different
+	// kinds gets two documents instead of the later write silently overwriting
+	// the earlier kind's document.
+	h.Write([]byte(s.SpanKind))
 	return strconv.FormatUint(h.Sum64(), 16)
 }

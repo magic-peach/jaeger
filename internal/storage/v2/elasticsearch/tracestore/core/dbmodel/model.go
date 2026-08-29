@@ -102,6 +102,10 @@ type KeyValue struct {
 type Service struct {
 	ServiceName   string `json:"serviceName"`
 	OperationName string `json:"operationName"`
+	// SpanKind is omitted for spans without a span.kind tag (e.g.
+	// SPAN_KIND_UNSPECIFIED), so documents written before this field existed are
+	// indistinguishable from those — both simply lack the field.
+	SpanKind string `json:"spanKind,omitempty"`
 }
 
 // Operation is the struct for span operation properties.
